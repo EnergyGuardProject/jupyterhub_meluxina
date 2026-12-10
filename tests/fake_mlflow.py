@@ -1,0 +1,107 @@
+"""
+A fake MLflow for testing mlflow_team_tokens.py. TEST ONLY.
+
+It answers the three mlflow-oidc-auth calls the service makes, the way the
+mlflow-oidc-auth docs describe them, and keeps everything in memory (a
+restart forgets everything):
+
+    POST   /api/2.0/mlflow/users                    create an account
+    POST   /api/2.0/mlflow/users/{username}/tokens  create a token for it
+    DELETE /api/2.0/mlflow/users                    delete an account
+
+Two extra pages help you check the results:
+
+    GET /fake/state   every account and how many tokens it has (no tokens shown)
+    GET /fake/check   log in with a team's username and token; 200 if it works
+
+Only the admin account (FAKE_ADMIN_USERNAME / FAKE_ADMIN_TOKEN) may use the
+three MLflow calls, like the key-maker account on the real server.
+
+Run: uvicorn fake_mlflow:app --host 0.0.0.0 --port 5000
+"""
+
+from __future__ import annotations
+
+import os
+import secrets
+from datetime import datetime, timedelta, timezone
+
+from fastapi import Body, Depends, FastAPI, HTTPException, status
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+
+ADMIN_USERNAME = os.environ.get("FAKE_ADMIN_USERNAME", "key-maker")
+ADMIN_TOKEN = os.environ.get("FAKE_ADMIN_TOKEN", "key-maker-test-token")
+
+# username -> {"display_name", "is_service_account", "tokens": {name: {"token", "expires_at"}}}
+USERS: dict[str, dict] = {}
+
+app = FastAPI(title="Fake MLflow (test only)")
+basic = HTTPBasic()
+
+
+def _admin(creds: HTTPBasicCredentials = Depends(basic)) -> None:
+    ok = secrets.compare_digest(creds.username, ADMIN_USERNAME) and secrets.compare_digest(
+        creds.password, ADMIN_TOKEN
+    )
+    if not ok:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Admin only")
+
+
+@app.post("/api/2.0/mlflow/users", status_code=201, dependencies=[Depends(_admin)])
+def create_user(body: dict = Body(...)) -> dict:
+    username = body.get("username")
+    if not username or not body.get("display_name"):
+        raise HTTPException(400, "username and display_name are required")
+    if username in USERS:
+        raise HTTPException(409, f"User {username} already exists")
+    USERS[username] = {
+        "display_name": body["display_name"],
+        "is_service_account": bool(body.get("is_service_account")),
+        "tokens": {},
+    }
+    return {"message": f"User {username} has been created"}
+
+
+@app.post("/api/2.0/mlflow/users/{username}/tokens", status_code=201, dependencies=[Depends(_admin)])
+def create_token(username: str, body: dict = Body(...)) -> dict:
+    user = USERS.get(username)
+    if user is None:
+        raise HTTPException(404, f"User {username} not found")
+    name, expiration = body.get("name"), body.get("expiration")
+    if not name or not expiration:
+        raise HTTPException(400, "name and expiration are required")
+    if name in user["tokens"]:
+        raise HTTPException(409, f"Token {name} already exists")
+    expires_at = datetime.fromisoformat(expiration.replace("Z", "+00:00"))
+    if expires_at - datetime.now(timezone.utc) > timedelta(days=366):
+        raise HTTPException(400, "Expiration is more than 366 days away")
+    token = f"mlf_{secrets.token_hex(4)}_{secrets.token_urlsafe(24)}"
+    user["tokens"][name] = {"token": token, "expires_at": expires_at.isoformat()}
+    return {"name": name, "token": token, "expires_at": expires_at.isoformat(), "active": True}
+
+
+@app.delete("/api/2.0/mlflow/users", dependencies=[Depends(_admin)])
+def delete_user(body: dict = Body(...)) -> dict:
+    if USERS.pop(body.get("username"), None) is None:
+        raise HTTPException(404, "User not found")
+    return {"message": "User deleted"}
+
+
+@app.get("/fake/state")
+def state() -> dict:
+    return {
+        username: {
+            "display_name": u["display_name"],
+            "is_service_account": u["is_service_account"],
+            "tokens": sorted(u["tokens"]),
+        }
+        for username, u in USERS.items()
+    }
+
+
+@app.get("/fake/check")
+def check(creds: HTTPBasicCredentials = Depends(basic)) -> dict:
+    user = USERS.get(creds.username)
+    if user and any(secrets.compare_digest(t["token"], creds.password) for t in user["tokens"].values()):
+        return {"result": f"Token works: logged in as {creds.username}"}
+    raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Wrong username or token", {"WWW-Authenticate": "Basic"})

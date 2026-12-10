@@ -12,6 +12,11 @@ token authenticates the Slurm job submission. The project sets the Slurm account
 and the working directory. The service user is the Slurm username for the REST
 requests. Users who do not belong to a team with a token cannot use the HPC.
 
+Each team also has its own **MLflow account**. The Hub gets the team's MLflow
+username and token from the [team MLflow token service](#mlflow) and passes
+them to the job, so notebooks log to MLflow as the team. Users' personal MLflow
+tokens, which the EnergyGuard hub uses, are never created or changed here.
+
 ## Login and spawn flow
 
 1. The user clicks sign in and logs in with Keycloak.
@@ -19,7 +24,7 @@ requests. Users who do not belong to a team with a token cannot use the HPC.
    email is present, it uses the Hub username.
 3. `pre_spawn_hook` calls `GET /users/{email}/token` on the token store with the
    `X-API-Key` header. The token store finds the user's team and returns its
-   `slurm_token`, `meluxina_project_name` and `service_user`.
+   `slurm_token`, `meluxina_project_name`, `service_user` and `team_name`.
 4. The Hub sets these values on the user's spawner.
    - `slurm_token` authenticates the job submission.
    - `account` is the MeluXina project name.
@@ -27,7 +32,11 @@ requests. Users who do not belong to a team with a token cannot use the HPC.
    - `current_working_directory` is `/project/home/<project>/jovyan/work`.
 
    Users cannot change any of these in the spawn form.
-5. The Hub submits the job to `slurmrestd`.
+5. The Hub calls `GET /teams/{team_name}/token` on the team MLflow token service
+   and adds `MLFLOW_TRACKING_URI`, `MLFLOW_TRACKING_USERNAME` and
+   `MLFLOW_TRACKING_PASSWORD` to this spawn's environment, together with
+   `EG_MLFLOW_PERSONAL_TOKEN=0`. See [MLflow](#mlflow).
+6. The Hub submits the job to `slurmrestd`.
 
 If the token store answers 400 or 404, or returns no token, project or service
 user, the user sees a "no HPC access" page. If the token store cannot be reached
@@ -35,7 +44,32 @@ or returns another error, the user sees a message that the HPC token service is
 unavailable. The check runs on every spawn, so changes to teams and tokens apply
 at the next spawn.
 
+MLflow never blocks a spawn. If the MLflow token service is not configured, has
+no token for the team, or cannot be reached, the Hub logs a warning and the
+server starts without MLflow credentials.
+
 Logging out of JupyterHub also ends the Keycloak session.
+
+## MLflow
+
+MLflow allows one personal access token per user, and the EnergyGuard hub
+already uses it. Creating another one for MeluXina would replace it and break
+MLflow on the EnergyGuard hub. So on MeluXina every team uses its own MLflow
+service account and token instead.
+
+- **Team MLflow token service** (`mlflow_team_tokens.py`). When the dashboard
+  creates a team, the service creates the team's MLflow service account and
+  token and stores the token encrypted in a Kubernetes Secret. The Hub asks it
+  for the team's token on every spawn. It runs in its own namespace,
+  `mlflow-team-tokens`, and is reached in the cluster at
+  `http://mlflow-team-tokens.mlflow-team-tokens.svc:8000`. Deployment steps are
+  in [`deploy/mlflow-team-tokens/README.md`](deploy/mlflow-team-tokens/README.md).
+- **Personal tokens off.** The Hub sets `EG_MLFLOW_PERSONAL_TOKEN=0` on every
+  spawn, so `energyguard-sdk` never creates a personal token on MeluXina and
+  uses the team credentials from the environment.
+- **Settings.** The Hub reads the service's address and API key from
+  `MLFLOW_TOKENS_URL` and `MLFLOW_TOKENS_API_KEY` (the `mlflow-tokens-url` and
+  `mlflow-tokens-api-key` keys in [Secrets](#secrets)).
 
 ## Slurm job settings
 
@@ -58,7 +92,13 @@ JupyterLab on the first run. It also expects a CA certificate at
 The kernel reproduces the one in
 [EnergyGuard-JupyterHub](https://github.com/epu-ntua/EnergyGuard-JupyterHub)'s
 `Dockerfile.singleuser`, built as a venv on shared storage in place of a
-container image. The `energyguard-sdk` and MLflow SSO layer is not installed.
+container image.
+
+It includes `energyguard-sdk` from the `energyguard-sdk` folder of this
+repository, installed from GitHub (`EG_SDK_SOURCE` in `values.yaml` sets the
+branch). On MeluXina its personal-token step is turned off
+(`EG_MLFLOW_PERSONAL_TOKEN=0`), so MLflow uses the team credentials the Hub
+provides. Without that variable the SDK behaves as on the EnergyGuard hub.
 
 There are two differences from the upstream image.
 
@@ -75,7 +115,7 @@ The job prologue builds the kernel and creates these files.
 
 | Path | Purpose |
 |------|---------|
-| `$HOME/eg-kernel/` | Kernel venv with the PyTorch module, mlflow, pandas, scikit-learn and other packages |
+| `$HOME/eg-kernel/` | Kernel venv with the PyTorch module, mlflow, energyguard-sdk, pandas, scikit-learn and other packages |
 | `$HOME/eg-kernel/bin/eg-kernel-launch` | Loads the PyTorch module and starts `ipykernel_launcher` |
 | `$VENV/share/jupyter/kernels/eg-default/kernel.json` | Registers the kernel in JupyterLab |
 | `$VENV/etc/jupyter/jupyter_server_config.py` | Sets `eg-default` as the default kernel |
@@ -110,6 +150,10 @@ exact name shown by `module spider PyTorch` on a login node, and increase
 | `values.yaml` | Helm values with the hub image, environment and all spawner and authenticator settings (`hub.extraConfig`) |
 | `Dockerfile` | Custom `k8s-hub` image with the SlurmRESTAPISpawner (`keycloak_integration` branch) |
 | `ingress.yaml` | Cilium Ingress with TLS for the public hostname |
+| `mlflow_team_tokens.py` | Team MLflow token service (FastAPI) |
+| `deploy/mlflow-team-tokens/` | Image, Kubernetes files and deployment steps for the token service |
+| `energyguard-sdk/` | EnergyGuard SDK installed in the kernel, with the `EG_MLFLOW_PERSONAL_TOKEN` switch |
+| `tests/` | Fake MLflow and a local Kubernetes setup for testing the token service |
 
 ## Secrets
 
@@ -127,6 +171,11 @@ keys under `stringData`.
 | `token-store-url` | Base URL of the token-store service |
 | `token-store-api-key` | API key for the token-store service |
 | `jupyterhub-crypt-key` | Key that encrypts `auth_state`, for example from `openssl rand -hex 32` |
+| `mlflow-tokens-url` | Optional. Address of the team MLflow token service, `http://mlflow-team-tokens.mlflow-team-tokens.svc:8000` |
+| `mlflow-tokens-api-key` | Optional. The token service's `HUB_API_KEY` |
+
+Without the two `mlflow-tokens-*` keys the Hub still works, and servers start
+without MLflow credentials.
 
 ## Deploy
 
@@ -153,3 +202,9 @@ kubectl create secret tls jupyter-cert -n jupyterhub \
   --cert=<hostname>.pem --key=<hostname>-key.pem
 HOSTNAME=<hostname> envsubst < ingress.yaml | kubectl apply -f -
 ```
+
+Deploy the team MLflow token service as described in
+[`deploy/mlflow-team-tokens/README.md`](deploy/mlflow-team-tokens/README.md).
+The kernel installs `energyguard-sdk` from this repository's `main` branch, so
+merge the `energyguard-sdk` folder into `main` before deploying this
+`values.yaml`.

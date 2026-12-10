@@ -1,0 +1,131 @@
+# The MLflow team tokens service on the MeluXina Kubernetes.
+#
+# Everything lives in its own namespace, mlflow-team-tokens, separate from the
+# hub's namespace (jupyterhub). The service may only touch Secrets in this
+# namespace, so it can never read the hub's Secrets.
+#
+# The Secrets with the keys are NOT in this file: create them with kubectl
+# (see README.md), so no key is ever committed to git.
+#
+# Apply (IMAGE is where the image was pushed, e.g. docker.io/<user>/mlflow-team-tokens:0.1.0):
+#   IMAGE=<image> envsubst < deploy/mlflow-team-tokens/k8s.yaml | kubectl apply -f -
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mlflow-team-tokens
+---
+# The identity the service runs as.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mlflow-team-tokens
+  namespace: mlflow-team-tokens
+---
+# What that identity may do: work with Secrets in this namespace only.
+# No "list": it cannot ask which Secrets exist.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: mlflow-team-tokens
+  namespace: mlflow-team-tokens
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "create", "update", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mlflow-team-tokens
+  namespace: mlflow-team-tokens
+subjects:
+  - kind: ServiceAccount
+    name: mlflow-team-tokens
+    namespace: mlflow-team-tokens
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: mlflow-team-tokens
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mlflow-team-tokens
+  namespace: mlflow-team-tokens
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: mlflow-team-tokens}
+  template:
+    metadata:
+      labels: {app: mlflow-team-tokens}
+    spec:
+      serviceAccountName: mlflow-team-tokens
+      # If the image registry is private, create a pull secret in THIS
+      # namespace (Secrets are not shared between namespaces) and uncomment:
+      # imagePullSecrets:
+      #   - name: regcred
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: mlflow-team-tokens
+          image: ${IMAGE}
+          env:
+            - {name: MLFLOW_TRACKING_URI, value: "https://mlflow.energy-guard.eu"}
+            # ENABLE_DOCS is deliberately not set: /docs is off on the real server.
+          envFrom:
+            - secretRef: {name: mlflow-team-tokens-config}   # key maker + API keys
+            - secretRef: {name: mlflow-team-tokens-fernet}   # encryption key
+          ports:
+            - containerPort: 8000
+          readinessProbe:
+            httpGet: {path: /health, port: 8000}
+          livenessProbe:
+            httpGet: {path: /health, port: 8000}
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+---
+# Address inside the cluster:
+#   http://mlflow-team-tokens.mlflow-team-tokens.svc:8000
+apiVersion: v1
+kind: Service
+metadata:
+  name: mlflow-team-tokens
+  namespace: mlflow-team-tokens
+spec:
+  selector: {app: mlflow-team-tokens}
+  ports:
+    - port: 8000
+      targetPort: 8000
+---
+# Who may connect: only the JupyterHub hub pod in the jupyterhub namespace.
+# Everything else in the cluster is blocked.
+# The dashboard (at ICCS) is NOT allowed yet: add a rule for it once it is
+# decided how it reaches this cluster (VPN tunnel).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mlflow-team-tokens
+  namespace: mlflow-team-tokens
+spec:
+  podSelector:
+    matchLabels: {app: mlflow-team-tokens}
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: jupyterhub}
+          podSelector:
+            matchLabels: {component: hub}
+      ports:
+        - port: 8000

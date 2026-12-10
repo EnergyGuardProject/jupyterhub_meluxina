@@ -44,6 +44,23 @@ hub:
         secretKeyRef:
           name: meluxina-credentials
           key: token-store-api-key
+    # Team MLflow token service (deploy/mlflow-team-tokens): gives each team's
+    # spawns that team's MLflow username and token. The URL is the service's
+    # in-cluster address, e.g. http://mlflow-team-tokens.mlflow-team-tokens.svc:8000,
+    # and the key is that service's HUB_API_KEY. Optional: without them the
+    # hub still starts and servers start without MLflow credentials.
+    MLFLOW_TOKENS_URL:
+      valueFrom:
+        secretKeyRef:
+          name: meluxina-credentials
+          key: mlflow-tokens-url
+          optional: true
+    MLFLOW_TOKENS_API_KEY:
+      valueFrom:
+        secretKeyRef:
+          name: meluxina-credentials
+          key: mlflow-tokens-api-key
+          optional: true
     # Encrypts auth_state at rest; required because we read the user's email
     # from the OAuth auth_state to resolve their per-user Slurm token.
     JUPYTERHUB_CRYPT_KEY:
@@ -117,7 +134,7 @@ hub:
           return f"{_PROJECT_HOME_BASE}/{project}/jovyan/work"
 
       async def resolve_slurm_token(spawner):
-          """Return (slurm_token, meluxina_project_name, service_user) for the user.
+          """Return (slurm_token, meluxina_project_name, service_user, team_name) for the user.
 
           Raises web.HTTPError:
           403 -> the user has no team token (no HPC access);
@@ -169,7 +186,49 @@ hub:
               "Loaded per-user Slurm token, project %s and service user %s for %s",
               project, service_user, username
           )
-          return token, project, service_user
+          return token, project, service_user, body.get("team_name")
+
+      async def resolve_mlflow_credentials(spawner, team_name):
+          """Return the team's MLflow settings as job environment variables.
+
+          Asks the team MLflow token service for the team's MLflow account and
+          token. MLflow is optional: if the service is not configured, has no
+          token for the team, or is down, this logs a warning and returns {}
+          so the server still starts (without MLflow credentials).
+          """
+          base = os.environ.get("MLFLOW_TOKENS_URL", "").rstrip("/")
+          api_key = os.environ.get("MLFLOW_TOKENS_API_KEY", "")
+          if not base or not api_key or not team_name:
+              spawner.log.warning(
+                  "No MLflow credentials for team %r: token service not configured or no team",
+                  team_name,
+              )
+              return {}
+          req = HTTPRequest(
+              base + "/teams/" + quote(team_name, safe="") + "/token",
+              method="GET",
+              headers={"X-API-Key": api_key},
+              request_timeout=15,
+          )
+          try:
+              resp = await AsyncHTTPClient().fetch(req)
+              body = json.loads(resp.body) or {}
+          except Exception as e:
+              # Never log the response body: on success it holds the token.
+              spawner.log.warning(
+                  "No MLflow credentials for team %r (%s); starting without them",
+                  team_name, getattr(e, "code", type(e).__name__),
+              )
+              return {}
+          if not (body.get("mlflow_tracking_uri") and body.get("mlflow_username") and body.get("mlflow_token")):
+              spawner.log.warning("Incomplete MLflow answer for team %r; starting without it", team_name)
+              return {}
+          spawner.log.info("Loaded MLflow account %s for team %r", body["mlflow_username"], team_name)
+          return {
+              "MLFLOW_TRACKING_URI": body["mlflow_tracking_uri"],
+              "MLFLOW_TRACKING_USERNAME": body["mlflow_username"],
+              "MLFLOW_TRACKING_PASSWORD": body["mlflow_token"],
+          }
 
       async def fetch_user_slurm_token(spawner):
           # Authoritative gate right before submission (also covers a direct
@@ -177,11 +236,25 @@ hub:
           # drives the Slurm account and working directory, and the team's
           # service user authenticates the REST requests; all are resolved
           # here and are NOT user-editable in the spawn form.
-          token, project, service_user = await resolve_slurm_token(spawner)
+          token, project, service_user, team_name = await resolve_slurm_token(spawner)
           spawner.slurm_token = token
           spawner.account = project
           spawner.slurm_user = service_user
           spawner.current_working_directory = _working_directory_for(project)
+
+          # The team's MLflow credentials go into THIS spawn's environment
+          # only. Build a new dict: the configured `environment` dict can be
+          # shared between spawners, and changing it in place could leak one
+          # team's token into another team's job.
+          # EG_MLFLOW_PERSONAL_TOKEN=0 stops energyguard-sdk from creating the
+          # user's personal MLflow token here (that would replace the token
+          # they use on the EnergyGuard hub); it uses these credentials instead.
+          mlflow_env = await resolve_mlflow_credentials(spawner, team_name)
+          spawner.environment = {
+              **spawner.environment,
+              **mlflow_env,
+              "EG_MLFLOW_PERSONAL_TOKEN": "0",
+          }
 
       c.SlurmRESTAPISpawner.pre_spawn_hook = fetch_user_slurm_token
 
@@ -227,7 +300,9 @@ hub:
       # adapted from a container image to a venv on shared storage. Built once
       # per Slurm service user: every member of a team spawns as the same Unix
       # user, so the first spawn for a new team pays the build and every spawn
-      # after it is a no-op. energyguard-sdk / MLflow SSO is NOT installed yet.
+      # after it is a no-op. energyguard-sdk is installed from this repo with
+      # its personal-token step turned off (EG_MLFLOW_PERSONAL_TOKEN=0, set per
+      # spawn by the hub): MLflow uses the team credentials the hub provides.
       #
       # MeluXina module providing PyTorch (built against the cluster's CUDA).
       # From `module spider PyTorch`: newest CUDA build, the -whl variant is
@@ -236,7 +311,12 @@ hub:
       # 2.6.1 (targeting 2.10) supports it.
       EG_TORCH_MODULE="PyTorch/2.9.1-foss-2025a-CUDA-12.8.0-whl"
 
-      EG_VERSION=1
+      # energyguard-sdk, from the energyguard-sdk folder of this repo. Change
+      # the ref after "@" to install another branch or tag.
+      EG_SDK_SOURCE="energyguard-sdk @ git+https://github.com/EnergyGuardProject/jupyterhub_meluxina.git@main#subdirectory=energyguard-sdk"
+
+      # v2: adds energyguard-sdk.
+      EG_VERSION=2
       EG_ENV="$HOME/eg-kernel"
       EG_STAMP="$EG_ENV/.eg-complete-v${EG_VERSION}"
       EG_LOCK="$HOME/.eg-kernel-build.lock"
@@ -294,7 +374,8 @@ hub:
                       scikit-learn==1.8.0 \
                       tqdm==4.67.1 \
                       requests==2.32.5 \
-                      pytorch_lightning==2.6.1
+                      pytorch_lightning==2.6.1 \
+                      "$EG_SDK_SOURCE"
               )
               EG_RC=$?
               if [[ $EG_RC -ne 0 ]]; then
