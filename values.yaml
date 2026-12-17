@@ -90,7 +90,8 @@ hub:
       # Public URL of this Hub. The Keycloak client jupyterhub-meluxina must
       # allow {_public_url}/hub/oauth_callback as a valid redirect URI and
       # {_public_url}/hub/login as a valid post logout redirect URI.
-      _public_url = "https://jupyterhub-meluxina.energy-guard.eu"
+      # PUBLIC_HUB_URL overrides it (e.g. the stage hub behind port-forward).
+      _public_url = os.environ.get("PUBLIC_HUB_URL", "https://jupyterhub-meluxina.energy-guard.eu")
 
       _keycloak_realm_url = (
           os.environ["KEYCLOAK_BASE_URL"].rstrip("/")
