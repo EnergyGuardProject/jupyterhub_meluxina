@@ -50,6 +50,11 @@ server starts without MLflow credentials.
 
 Logging out of JupyterHub also ends the Keycloak session.
 
+The Keycloak client `jupyterhub-meluxina` must list
+`https://jupyterhub-meluxina.energy-guard.eu/hub/oauth_callback` as a valid
+redirect URI and `https://jupyterhub-meluxina.energy-guard.eu/hub/login` as a
+valid post logout redirect URI. Both come from `_public_url` in `values.yaml`.
+
 ## MLflow
 
 MLflow allows one personal access token per user, and the EnergyGuard hub
@@ -163,7 +168,7 @@ keys under `stringData`.
 
 | Key | Content |
 |-----|---------|
-| `compute-hub-base` | Public URL of the Hub. The Keycloak client redirect URIs must match it |
+| `compute-hub-base` | Public URL of the Hub that compute nodes use to reach the Hub API |
 | `keycloak_base_url` | Keycloak base URL |
 | `keycloak_realm` | Keycloak realm |
 | `keycloak_client_id` | Keycloak client ID |
