@@ -1,0 +1,37 @@
+# Stage overrides for the stage hub (Helm release jupyterhub-stage, namespace
+# jupyterhub-stage). Used on top of values.yaml:
+#
+#   helm upgrade --install jupyterhub-stage jupyterhub/jupyterhub --version 4.3.2 \
+#     -n jupyterhub-stage -f values.yaml -f values-stage.yaml
+#
+# Production never uses this file. The stage keys are in the stage Secret
+# meluxina-credentials (namespace jupyterhub-stage), not here.
+hub:
+  extraEnv:
+    # Stage jobs build and use $HOME/test_restapi-stage and $HOME/eg-kernel-stage,
+    # so they never touch production's $HOME/eg-kernel (same service user, same $HOME).
+    EG_SUFFIX: "-stage"
+    # Keycloak sends the browser back here after login and logout: the end of
+    # the tunnel "kubectl port-forward -n jupyterhub-stage svc/proxy-public 8080:80".
+    PUBLIC_HUB_URL: "http://localhost:8080"
+  networkPolicy:
+    # Let the hub call the stage token service. Its own rule lets the hub in;
+    # this lets the hub out (on Cilium the chart's default rules may not cover
+    # pods inside the cluster).
+    egress:
+      - to:
+          - namespaceSelector:
+              matchLabels: {kubernetes.io/metadata.name: mlflow-team-tokens-stage}
+            podSelector:
+              matchLabels: {app: mlflow-team-tokens}
+        ports:
+          - port: 8000
+            protocol: TCP
+proxy:
+  service:
+    type: ClusterIP   # reached only through kubectl port-forward, no public address
+prePuller:
+  continuous:
+    enabled: false    # no image-pulling pod on every node: notebooks run on Slurm, not in Kubernetes
+  hook:
+    enabled: false

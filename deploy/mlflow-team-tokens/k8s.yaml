@@ -8,19 +8,24 @@
 # (see README.md), so no key is ever committed to git.
 #
 # Apply (IMAGE is where the image was pushed, e.g. docker.io/<user>/mlflow-team-tokens:0.1.0):
-#   IMAGE=<image> envsubst < deploy/mlflow-team-tokens/k8s.yaml | kubectl apply -f -
+#   IMAGE=<image> TOKENS_NS=mlflow-team-tokens HUB_NS=jupyterhub \
+#     envsubst '$IMAGE $TOKENS_NS $HUB_NS' < deploy/mlflow-team-tokens/k8s.yaml | kubectl apply -f -
+#
+# TOKENS_NS is this service's namespace and HUB_NS the hub allowed to call it:
+#   production: TOKENS_NS=mlflow-team-tokens        HUB_NS=jupyterhub
+#   stage:      TOKENS_NS=mlflow-team-tokens-stage  HUB_NS=jupyterhub-stage
 
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: mlflow-team-tokens
+  name: ${TOKENS_NS}
 ---
 # The identity the service runs as.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: mlflow-team-tokens
-  namespace: mlflow-team-tokens
+  namespace: ${TOKENS_NS}
 ---
 # What that identity may do: work with Secrets in this namespace only.
 # No "list": it cannot ask which Secrets exist.
@@ -28,7 +33,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: mlflow-team-tokens
-  namespace: mlflow-team-tokens
+  namespace: ${TOKENS_NS}
 rules:
   - apiGroups: [""]
     resources: ["secrets"]
@@ -38,11 +43,11 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: mlflow-team-tokens
-  namespace: mlflow-team-tokens
+  namespace: ${TOKENS_NS}
 subjects:
   - kind: ServiceAccount
     name: mlflow-team-tokens
-    namespace: mlflow-team-tokens
+    namespace: ${TOKENS_NS}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
@@ -52,9 +57,11 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: mlflow-team-tokens
-  namespace: mlflow-team-tokens
+  namespace: ${TOKENS_NS}
 spec:
-  replicas: 1
+  replicas: 1             # exactly one: renewals are serialized inside the pod
+  strategy:
+    type: Recreate        # never two pods at once, not even during an update
   selector:
     matchLabels: {app: mlflow-team-tokens}
   template:
@@ -101,7 +108,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: mlflow-team-tokens
-  namespace: mlflow-team-tokens
+  namespace: ${TOKENS_NS}
 spec:
   selector: {app: mlflow-team-tokens}
   ports:
@@ -116,7 +123,7 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: mlflow-team-tokens
-  namespace: mlflow-team-tokens
+  namespace: ${TOKENS_NS}
 spec:
   podSelector:
     matchLabels: {app: mlflow-team-tokens}
@@ -124,7 +131,7 @@ spec:
   ingress:
     - from:
         - namespaceSelector:
-            matchLabels: {kubernetes.io/metadata.name: jupyterhub}
+            matchLabels: {kubernetes.io/metadata.name: ${HUB_NS}}
           podSelector:
             matchLabels: {component: hub}
       ports:

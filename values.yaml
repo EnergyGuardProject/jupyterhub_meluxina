@@ -325,8 +325,14 @@ hub:
       # Config set on c.SlurmRESTAPISpawner applies to this subclass too.
       c.JupyterHub.spawner_class = MeluxinaSlurmSpawner
 
+      # EG_SUFFIX is added to the job's folder names in the prologue ($HOME is
+      # shared by every hub that spawns as the same service user). Empty on
+      # production, so its paths stay $HOME/test_restapi and $HOME/eg-kernel.
+      # The stage hub sets "-stage" (values-stage.yaml), so its jobs build
+      # their own $HOME/eg-kernel-stage and never touch production's kernel.
       c.SlurmRESTAPISpawner.environment = {
-          "COMPUTE_HUB_BASE": os.environ["COMPUTE_HUB_BASE"]
+          "COMPUTE_HUB_BASE": os.environ["COMPUTE_HUB_BASE"],
+          "EG_SUFFIX": os.environ.get("EG_SUFFIX", ""),
       }
       c.SlurmRESTAPISpawner.slurmrestd_url = "https://slurm.cloud.lxp.lu"
       # slurmrestd at slurm.cloud.lxp.lu dropped v0.0.40 (404); it now serves
@@ -354,7 +360,9 @@ hub:
       c.SlurmRESTAPISpawner.prologue = """
       export HOME=$(getent passwd $USER | cut -d: -f6)
       module load Python
-      export VENV="$HOME/test_restapi"
+      # ${EG_SUFFIX} is empty on production and "-stage" on the stage hub
+      # (see c.SlurmRESTAPISpawner.environment).
+      export VENV="$HOME/test_restapi${EG_SUFFIX}"
       if [[ ! -d $VENV ]]; then
           python3 -m venv $VENV
           source $VENV/bin/activate
@@ -383,13 +391,13 @@ hub:
 
       # energyguard-sdk, from the energyguard-sdk folder of this repo. Change
       # the ref after "@" to install another branch or tag.
-      EG_SDK_SOURCE="energyguard-sdk @ git+https://github.com/EnergyGuardProject/jupyterhub_meluxina.git@main#subdirectory=energyguard-sdk"
+      EG_SDK_SOURCE="energyguard-sdk @ git+https://github.com/EnergyGuardProject/jupyterhub_meluxina.git@mlflow_integration#subdirectory=energyguard-sdk"
 
       # v2: adds energyguard-sdk.
       EG_VERSION=2
-      EG_ENV="$HOME/eg-kernel"
+      EG_ENV="$HOME/eg-kernel${EG_SUFFIX}"
       EG_STAMP="$EG_ENV/.eg-complete-v${EG_VERSION}"
-      EG_LOCK="$HOME/.eg-kernel-build.lock"
+      EG_LOCK="$HOME/.eg-kernel-build${EG_SUFFIX}.lock"
 
       # Never start a build the job cannot finish. The spawn form lets users
       # pick the wall clock (as low as 10 min), and a build killed halfway

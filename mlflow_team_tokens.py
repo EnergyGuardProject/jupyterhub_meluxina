@@ -19,13 +19,16 @@ the hub have different keys, so only the hub can read tokens.
 
 MLflow calls (mlflow-oidc-auth), made as the "key maker" admin account
     POST   /api/2.0/mlflow/users                    create the team account
-    POST   /api/2.0/mlflow/users/{username}/tokens  create a token for it
+    PATCH  /api/2.0/mlflow/users/access-token       set the account's token
     DELETE /api/2.0/mlflow/users                    delete the team account
 
 Tokens expire (mlflow-oidc-auth allows at most 366 days). When the hub
 asks for a token that expires within RENEW_BEFORE_DAYS, a new one is
-created and stored. The old one keeps working until it expires, so jobs
-that are already running are not affected.
+created and stored. An account has ONE token (production's mlflow-oidc-auth
+has no named tokens): the new one replaces the old one at once, so a job
+that is running at that moment loses MLflow access until it restarts.
+Renewals of one team are therefore done one at a time (a lock per team),
+and the service runs as a single pod.
 
 Environment variables
     MLFLOW_TRACKING_URI      MLflow base URL, e.g. https://mlflow.energy-guard.eu
@@ -38,6 +41,7 @@ Environment variables
     TOKEN_LIFETIME_DAYS      optional, default 365, at most 366
     RENEW_BEFORE_DAYS        optional, default 30
     ENABLE_DOCS              optional, "true" turns on the /docs test page; default off
+    ACCOUNT_PREFIX           optional, start of MLflow account names; default "meluxina-team-"
 
 Requirements: fastapi, uvicorn, requests, cryptography, kubernetes
 Run:          uvicorn mlflow_team_tokens:app --host 0.0.0.0 --port 8000
@@ -52,8 +56,9 @@ import logging
 import os
 import re
 import secrets
+import threading
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from urllib.parse import quote
 
 import requests
 from cryptography.fernet import Fernet, InvalidToken
@@ -91,7 +96,9 @@ RENEW_BEFORE_DAYS = int(os.environ.get("RENEW_BEFORE_DAYS", "30"))
 ENABLE_DOCS = os.environ.get("ENABLE_DOCS", "false").strip().lower() == "true"
 
 SECRET_PREFIX = "mlflow-team-"
-ACCOUNT_PREFIX = "meluxina-team-"
+# Start of every MLflow account name this service creates. Stage sets its own
+# (e.g. "meluxina-stage-team-") so its accounts are easy to find and remove.
+ACCOUNT_PREFIX = os.environ.get("ACCOUNT_PREFIX", "meluxina-team-")
 SECRET_LABELS = {"app.kubernetes.io/name": "mlflow-team-tokens"}
 HTTP_TIMEOUT = 30
 
@@ -187,18 +194,20 @@ def _create_account(username: str, team_name: str) -> None:
 
 
 def _create_token(username: str) -> tuple[str, str]:
-    """Create a new named token for the account. Returns (token, expires_at).
+    """Give the account a new token. Returns (token, expires_at).
 
-    Named tokens do not replace each other, so creating one never breaks a
-    token that is already in use.
+    PATCH /users/access-token exists in every mlflow-oidc-auth version; the
+    named-token call (POST /users/{username}/tokens) only from v8, and the
+    production server answers it with 404. As an admin, the key maker may
+    set the token of another account by naming it in "username".
+
+    The new token REPLACES the account's previous one at once.
     """
-    now = datetime.now(timezone.utc)
-    expiration = (now + timedelta(days=TOKEN_LIFETIME_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    expiration = (datetime.now(timezone.utc) + timedelta(days=TOKEN_LIFETIME_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
     resp = _mlflow(
-        "POST",
-        f"/api/2.0/mlflow/users/{quote(username, safe='')}/tokens",
-        # Token names must be unique per account: the time plus a random part.
-        json={"name": f"meluxina-hub-{now:%Y%m%d%H%M%S}-{secrets.token_hex(3)}", "expiration": expiration},
+        "PATCH",
+        "/api/2.0/mlflow/users/access-token",
+        json={"username": username, "expiration": expiration},
     )
     if not resp.ok:
         raise _mlflow_error("create a token", resp)
@@ -376,6 +385,12 @@ def create_team(body: TeamCreate, response: Response) -> TeamInfo:
 @app.put("/teams/{team_name}", response_model=TeamInfo, dependencies=[dashboard_only])
 def rename_team(team_name: str, body: TeamRename) -> TeamInfo:
     """Move the team's Secret to the new name. MLflow is not touched."""
+    # Never at the same time as a renewal of this team's token.
+    with _renew_locks[_secret_name(team_name)]:
+        return _rename_team(team_name, body)
+
+
+def _rename_team(team_name: str, body: TeamRename) -> TeamInfo:
     old = _read_secret(_secret_name(team_name))
     if old is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Team not found")
@@ -425,24 +440,10 @@ def get_team_token(team_name: str) -> TeamToken:
     fields = _fields(secret)
 
     if _expires_soon(fields.get("expires_at", "")):
-        try:
-            token, expires_at = _create_token(fields["mlflow_username"])
-            renewed = _new_fields(fields["team_name"], fields["mlflow_username"], token, expires_at)
-            _k8s().replace_namespaced_secret(
-                secret.metadata.name,
-                NAMESPACE,
-                _secret_body(secret.metadata.name, renewed, secret.metadata.resource_version),
-            )
-            fields = renewed
-            log.info("Renewed MLflow token for team %r", team_name)
-        except ApiException as exc:
-            if exc.status != 409:
-                raise
-            # Another request renewed it at the same moment: use theirs.
-            fields = _fields(_read_secret(secret.metadata.name))
-        except HTTPException:
-            # MLflow is down. Hand out the current token if it still works.
-            log.warning("Could not renew MLflow token for team %r; using the current one", team_name)
+        # One renewal per team at a time: a second token would replace the
+        # first, and the Secret could end up holding the replaced one.
+        with _renew_locks[secret.metadata.name]:
+            secret, fields = _renew_if_still_needed(team_name, secret.metadata.name)
 
     return TeamToken(
         team_name=fields["team_name"],
@@ -451,3 +452,45 @@ def get_team_token(team_name: str) -> TeamToken:
         mlflow_token=_decrypt(fields),
         expires_at=fields["expires_at"],
     )
+
+
+_renew_locks: defaultdict[str, threading.Lock] = defaultdict(threading.Lock)
+
+
+def _renew_if_still_needed(team_name: str, secret_name: str) -> tuple[client.V1Secret, dict]:
+    """Renew the team's token, unless a request that held the lock before did.
+
+    Call only while holding _renew_locks[secret_name].
+    """
+    secret = _read_secret(secret_name)
+    if secret is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Team has no MLflow token")
+    fields = _fields(secret)
+    if not _expires_soon(fields.get("expires_at", "")):
+        return secret, fields
+
+    try:
+        token, expires_at = _create_token(fields["mlflow_username"])
+    except HTTPException:
+        # MLflow is down. Hand out the current token if it still works.
+        log.warning("Could not renew MLflow token for team %r; using the current one", team_name)
+        return secret, fields
+
+    # From here on only the new token works, so it must be saved.
+    for _ in range(3):
+        renewed = _new_fields(fields["team_name"], fields["mlflow_username"], token, expires_at)
+        try:
+            _k8s().replace_namespaced_secret(
+                secret_name, NAMESPACE, _secret_body(secret_name, renewed, secret.metadata.resource_version)
+            )
+            log.info("Renewed MLflow token for team %r", team_name)
+            return secret, renewed
+        except ApiException as exc:
+            if exc.status != 409:
+                raise
+            # The Secret changed since it was read: read it again and retry.
+            secret = _read_secret(secret_name)
+            if secret is None:
+                raise HTTPException(status.HTTP_404_NOT_FOUND, "Team has no MLflow token")
+            fields = _fields(secret)
+    raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Could not save the renewed token, try again")

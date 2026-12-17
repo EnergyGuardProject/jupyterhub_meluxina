@@ -82,7 +82,7 @@ kubectl get secrets -n mlflow-tokens-test
 # a Secret named like mlflow-team-solar-lab-2422bbc4
 ```
 
-See that the stored token is encrypted (it starts with `gAAAAA`, not `mlf_`):
+See that the stored token is encrypted (it starts with `gAAAAA`):
 
 ```powershell
 $name = "mlflow-team-solar-lab-2422bbc4"   # the name from the list above
@@ -125,8 +125,9 @@ kubectl set env deployment/mlflow-team-tokens -n mlflow-tokens-test RENEW_BEFORE
 
 The pod restarts, which stops the first port-forward. Start it again (step 4).
 Then get the Wind Lab token twice: the token is different each time, and
-http://localhost:5000/fake/state shows the token count going up. Old tokens
-still pass `/fake/check`.
+http://localhost:5000/fake/state still shows one token. The old token now
+fails `/fake/check` (401): like the production MLflow, an account has one
+token and a new one replaces it.
 
 Undo it:
 

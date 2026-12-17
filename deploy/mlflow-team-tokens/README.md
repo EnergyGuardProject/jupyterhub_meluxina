@@ -63,7 +63,9 @@ uncomment `imagePullSecrets` in `k8s.yaml`.
 ## 3. Deploy
 
 ```bash
-IMAGE=$IMAGE envsubst < deploy/mlflow-team-tokens/k8s.yaml | kubectl apply -f -
+# Production. For stage: TOKENS_NS=mlflow-team-tokens-stage HUB_NS=jupyterhub-stage
+IMAGE=$IMAGE TOKENS_NS=mlflow-team-tokens HUB_NS=jupyterhub \
+  envsubst '$IMAGE $TOKENS_NS $HUB_NS' < deploy/mlflow-team-tokens/k8s.yaml | kubectl apply -f -
 kubectl get pods -n mlflow-team-tokens        # READY 1/1, Running
 kubectl logs -n mlflow-team-tokens deploy/mlflow-team-tokens
 ```

@@ -2,16 +2,19 @@
 A fake MLflow for testing mlflow_team_tokens.py. TEST ONLY.
 
 It answers the three mlflow-oidc-auth calls the service makes, the way the
-mlflow-oidc-auth docs describe them, and keeps everything in memory (a
-restart forgets everything):
+production server (mlflow-oidc-auth before v8, no named tokens) does, and
+keeps everything in memory (a restart forgets everything):
 
     POST   /api/2.0/mlflow/users                    create an account
-    POST   /api/2.0/mlflow/users/{username}/tokens  create a token for it
+    PATCH  /api/2.0/mlflow/users/access-token       set the account's token
     DELETE /api/2.0/mlflow/users                    delete an account
+
+An account has one token: a new one replaces the old one, which then stops
+working.
 
 Two extra pages help you check the results:
 
-    GET /fake/state   every account and how many tokens it has (no tokens shown)
+    GET /fake/state   every account and how many tokens it has (0 or 1, no tokens shown)
     GET /fake/check   log in with a team's username and token; 200 if it works
 
 Only the admin account (FAKE_ADMIN_USERNAME / FAKE_ADMIN_TOKEN) may use the
@@ -32,7 +35,7 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 ADMIN_USERNAME = os.environ.get("FAKE_ADMIN_USERNAME", "key-maker")
 ADMIN_TOKEN = os.environ.get("FAKE_ADMIN_TOKEN", "key-maker-test-token")
 
-# username -> {"display_name", "is_service_account", "tokens": {name: {"token", "expires_at"}}}
+# username -> {"display_name", "is_service_account", "tokens": {"default": {"token", "expires_at"}}}
 USERS: dict[str, dict] = {}
 
 app = FastAPI(title="Fake MLflow (test only)")
@@ -62,22 +65,22 @@ def create_user(body: dict = Body(...)) -> dict:
     return {"message": f"User {username} has been created"}
 
 
-@app.post("/api/2.0/mlflow/users/{username}/tokens", status_code=201, dependencies=[Depends(_admin)])
-def create_token(username: str, body: dict = Body(...)) -> dict:
+@app.patch("/api/2.0/mlflow/users/access-token", dependencies=[Depends(_admin)])
+def set_access_token(body: dict = Body(...)) -> dict:
+    # The real server also lets a user set their own token without "username";
+    # the service always names the account, as the admin.
+    username, expiration = body.get("username"), body.get("expiration")
     user = USERS.get(username)
     if user is None:
         raise HTTPException(404, f"User {username} not found")
-    name, expiration = body.get("name"), body.get("expiration")
-    if not name or not expiration:
-        raise HTTPException(400, "name and expiration are required")
-    if name in user["tokens"]:
-        raise HTTPException(409, f"Token {name} already exists")
+    if not expiration:
+        raise HTTPException(400, "expiration is required")
     expires_at = datetime.fromisoformat(expiration.replace("Z", "+00:00"))
     if expires_at - datetime.now(timezone.utc) > timedelta(days=366):
-        raise HTTPException(400, "Expiration is more than 366 days away")
-    token = f"mlf_{secrets.token_hex(4)}_{secrets.token_urlsafe(24)}"
-    user["tokens"][name] = {"token": token, "expires_at": expires_at.isoformat()}
-    return {"name": name, "token": token, "expires_at": expires_at.isoformat(), "active": True}
+        raise HTTPException(400, "Expiration date must be less than 1 year in the future")
+    token = secrets.token_urlsafe(24)
+    user["tokens"] = {"default": {"token": token, "expires_at": expires_at.isoformat()}}  # replaces the old one
+    return {"token": token, "message": f"Token for {username} has been created"}
 
 
 @app.delete("/api/2.0/mlflow/users", dependencies=[Depends(_admin)])
