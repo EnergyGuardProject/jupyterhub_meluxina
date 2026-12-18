@@ -1,0 +1,142 @@
+# TEST ONLY: runs the service and a fake MLflow in Docker Desktop's Kubernetes.
+# Every key and password below is a made-up test value. Never use them for real.
+#
+#   kubectl apply -f tests/k8s-test.yaml
+#   kubectl delete namespace mlflow-tokens-test     (removes everything)
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mlflow-tokens-test
+---
+# The identity the service runs as inside Kubernetes.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mlflow-team-tokens
+  namespace: mlflow-tokens-test
+---
+# What that identity may do: work with Secrets in this namespace, nothing else.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: mlflow-team-tokens
+  namespace: mlflow-tokens-test
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "create", "update", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mlflow-team-tokens
+  namespace: mlflow-tokens-test
+subjects:
+  - kind: ServiceAccount
+    name: mlflow-team-tokens
+    namespace: mlflow-tokens-test
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: mlflow-team-tokens
+---
+# Key-maker credentials and API keys (test values).
+apiVersion: v1
+kind: Secret
+metadata:
+  name: mlflow-team-tokens-config
+  namespace: mlflow-tokens-test
+type: Opaque
+stringData:
+  MLFLOW_ADMIN_USERNAME: key-maker
+  MLFLOW_ADMIN_TOKEN: key-maker-test-token
+  DASHBOARD_API_KEY: dashboard-test-key
+  HUB_API_KEY: hub-test-key
+---
+# The encryption key, kept in its own Secret (test value).
+apiVersion: v1
+kind: Secret
+metadata:
+  name: mlflow-team-tokens-fernet
+  namespace: mlflow-tokens-test
+type: Opaque
+stringData:
+  FERNET_KEY: KNVxkPiLKfFTXg9KrydPWH1p836UKgXURLwTtkEbW1o=
+---
+# The fake MLflow.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fake-mlflow
+  namespace: mlflow-tokens-test
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: fake-mlflow}
+  template:
+    metadata:
+      labels: {app: fake-mlflow}
+    spec:
+      containers:
+        - name: fake-mlflow
+          image: mlflow-team-tokens:test
+          imagePullPolicy: Never          # use the image built on this machine
+          command: ["uvicorn", "fake_mlflow:app", "--host", "0.0.0.0", "--port", "5000"]
+          env:
+            - {name: FAKE_ADMIN_USERNAME, value: key-maker}
+            - {name: FAKE_ADMIN_TOKEN, value: key-maker-test-token}
+          ports:
+            - containerPort: 5000
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fake-mlflow
+  namespace: mlflow-tokens-test
+spec:
+  selector: {app: fake-mlflow}
+  ports:
+    - port: 5000
+      targetPort: 5000
+---
+# The service being tested.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mlflow-team-tokens
+  namespace: mlflow-tokens-test
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: mlflow-team-tokens}
+  template:
+    metadata:
+      labels: {app: mlflow-team-tokens}
+    spec:
+      serviceAccountName: mlflow-team-tokens
+      containers:
+        - name: mlflow-team-tokens
+          image: mlflow-team-tokens:test
+          imagePullPolicy: Never
+          env:
+            - {name: MLFLOW_TRACKING_URI, value: "http://fake-mlflow:5000"}
+            - {name: ENABLE_DOCS, value: "true"}
+          envFrom:
+            - secretRef: {name: mlflow-team-tokens-config}
+            - secretRef: {name: mlflow-team-tokens-fernet}
+          ports:
+            - containerPort: 8000
+          readinessProbe:
+            httpGet: {path: /health, port: 8000}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mlflow-team-tokens
+  namespace: mlflow-tokens-test
+spec:
+  selector: {app: mlflow-team-tokens}
+  ports:
+    - port: 8000
+      targetPort: 8000

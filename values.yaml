@@ -4,7 +4,17 @@ imagePullSecrets:
 ingress:
   enabled: false
 
+# Idle culling is off: a nohup/background run in a server produces no activity,
+# so the culler would stop servers mid-training. Sessions end at the Slurm
+# time limit chosen in the spawn form instead.
+cull:
+  enabled: false
+
 hub:
+  # SQLite on the hub-db-dir PVC, so users and running servers survive hub
+  # restarts and redeploys.
+  db:
+    type: sqlite-pvc
   image:
     name: theopnt12/jupyterhub-meluxina
     tag: v4-amd64
@@ -44,6 +54,23 @@ hub:
         secretKeyRef:
           name: meluxina-credentials
           key: token-store-api-key
+    # Team MLflow token service (deploy/mlflow-team-tokens): gives each team's
+    # spawns that team's MLflow username and token. The URL is the service's
+    # in-cluster address, e.g. http://mlflow-team-tokens.mlflow-team-tokens.svc:8000,
+    # and the key is that service's HUB_API_KEY. Optional: without them the
+    # hub still starts and servers start without MLflow credentials.
+    MLFLOW_TOKENS_URL:
+      valueFrom:
+        secretKeyRef:
+          name: meluxina-credentials
+          key: mlflow-tokens-url
+          optional: true
+    MLFLOW_TOKENS_API_KEY:
+      valueFrom:
+        secretKeyRef:
+          name: meluxina-credentials
+          key: mlflow-tokens-api-key
+          optional: true
     # Encrypts auth_state at rest; required because we read the user's email
     # from the OAuth auth_state to resolve their per-user Slurm token.
     JUPYTERHUB_CRYPT_KEY:
@@ -51,18 +78,34 @@ hub:
         secretKeyRef:
           name: meluxina-credentials
           key: jupyterhub-crypt-key
+  networkPolicy:
+    # Let the hub call the team MLflow token service. Its own rule lets the hub
+    # in; this lets the hub out (on Cilium the chart's private-IP rule does not
+    # cover pods inside the cluster). values-stage.yaml replaces this list with
+    # the same rule for mlflow-team-tokens-stage.
+    egress:
+      - to:
+          - namespaceSelector:
+              matchLabels: {kubernetes.io/metadata.name: mlflow-team-tokens}
+            podSelector:
+              matchLabels: {app: mlflow-team-tokens}
+        ports:
+          - port: 8000
+            protocol: TCP
 
   extraConfig:
     01-custom-config: |
-      c.JupyterHub.spawner_class = "slurmrestapispawner.SlurmRESTAPISpawner"
 
       # Keycloak (OIDC) authentication via GenericOAuthenticator.
       from urllib.parse import urlencode
       from oauthenticator.generic import GenericOAuthenticator
       c.JupyterHub.authenticator_class = GenericOAuthenticator
 
-      # Public URL of this Hub; the Keycloak client's redirect URIs must match.
-      _base_url = os.environ["COMPUTE_HUB_BASE"].rstrip("/")
+      # Public URL of this Hub. The Keycloak client jupyterhub-meluxina must
+      # allow {_public_url}/hub/oauth_callback as a valid redirect URI and
+      # {_public_url}/hub/login as a valid post logout redirect URI.
+      # PUBLIC_HUB_URL overrides it (e.g. the stage hub behind port-forward).
+      _public_url = os.environ.get("PUBLIC_HUB_URL", "https://jupyterhub-meluxina.energy-guard.eu")
 
       _keycloak_realm_url = (
           os.environ["KEYCLOAK_BASE_URL"].rstrip("/")
@@ -74,7 +117,7 @@ hub:
       c.GenericOAuthenticator.authorize_url = _keycloak_realm_url + "/auth"
       c.GenericOAuthenticator.token_url = _keycloak_realm_url + "/token"
       c.GenericOAuthenticator.userdata_url = _keycloak_realm_url + "/userinfo"
-      c.GenericOAuthenticator.oauth_callback_url = _base_url + "/hub/oauth_callback"
+      c.GenericOAuthenticator.oauth_callback_url = _public_url + "/hub/oauth_callback"
       c.GenericOAuthenticator.login_service = "Keycloak"
       c.GenericOAuthenticator.scope = ["openid", "profile", "email"]
       c.GenericOAuthenticator.username_claim = "preferred_username"
@@ -83,13 +126,17 @@ hub:
       # Persist the OAuth response (encrypted with JUPYTERHUB_CRYPT_KEY) so the
       # spawner can read the user's email and resolve their per-user Slurm token.
       c.GenericOAuthenticator.enable_auth_state = True
+      # Never re-validate against Keycloak after login. Otherwise an expired
+      # Keycloak session marks the user's auth as stale and the Hub rejects the
+      # running server's API token (activity updates get 403).
+      c.GenericOAuthenticator.auth_refresh_age = 0
 
       # RP-initiated logout: logging out of JupyterHub also ends the Keycloak
       # SSO session, otherwise the next login silently re-authenticates.
       c.GenericOAuthenticator.logout_redirect_url = (
           _keycloak_realm_url + "/logout?" + urlencode({
               "client_id": os.environ["KEYCLOAK_CLIENT_ID"],
-              "post_logout_redirect_uri": _base_url + "/hub/login",
+              "post_logout_redirect_uri": _public_url + "/hub/login",
           })
       )
 
@@ -116,8 +163,18 @@ hub:
       def _working_directory_for(project):
           return f"{_PROJECT_HOME_BASE}/{project}/jovyan/work"
 
+      # Where a job builds and keeps its Python environments (the server venv
+      # and the eg-default kernel venv). On the PROJECT's storage, not in the
+      # service user's $HOME: $HOME has a 100,000-file quota, and those venvs
+      # alone are tens of thousands of files (the project allows 1,000,000).
+      # One folder per service user, directly in the working directory, which
+      # every service user of the project can already write to (Slurm writes
+      # the jobs' output there). The leading dot hides it in JupyterLab.
+      def _env_root_for(project, service_user):
+          return f"{_working_directory_for(project)}/.energyguard-{service_user}"
+
       async def resolve_slurm_token(spawner):
-          """Return (slurm_token, meluxina_project_name, service_user) for the user.
+          """Return (slurm_token, meluxina_project_name, service_user, team_name) for the user.
 
           Raises web.HTTPError:
           403 -> the user has no team token (no HPC access);
@@ -169,7 +226,63 @@ hub:
               "Loaded per-user Slurm token, project %s and service user %s for %s",
               project, service_user, username
           )
-          return token, project, service_user
+          return token, project, service_user, body.get("team_name")
+
+      async def resolve_mlflow_credentials(spawner, team_name):
+          """Return the team's MLflow settings as job environment variables.
+
+          Asks the team MLflow token service for the team's MLflow account and
+          token. A team that has no account yet (the service answers 404) gets
+          one: the hub asks the service to create it. MLflow is optional: if
+          the service is not configured, cannot give the team a token, or is
+          down, this logs a warning and returns {} so the server still starts
+          (without MLflow credentials).
+          """
+          base = os.environ.get("MLFLOW_TOKENS_URL", "").rstrip("/")
+          api_key = os.environ.get("MLFLOW_TOKENS_API_KEY", "")
+          if not base or not api_key or not team_name:
+              spawner.log.warning(
+                  "No MLflow credentials for team %r: token service not configured or no team",
+                  team_name,
+              )
+              return {}
+          url = base + "/teams/" + quote(team_name, safe="") + "/token"
+          headers = {"X-API-Key": api_key}
+          try:
+              try:
+                  resp = await AsyncHTTPClient().fetch(
+                      HTTPRequest(url, method="GET", headers=headers, request_timeout=15)
+                  )
+              except HTTPClientError as e:
+                  if e.code != 404:
+                      raise
+                  # The team has no MLflow account: one created by the
+                  # dashboard's call failed, or the team is older than the
+                  # service. Ask for one. The service keeps a team to one
+                  # account, also when two servers start at once, and refuses
+                  # (409) for a team the dashboard has just deleted or renamed.
+                  # Creating takes two MLflow calls, hence the longer timeout.
+                  spawner.log.info("Team %r has no MLflow account yet; asking for one", team_name)
+                  resp = await AsyncHTTPClient().fetch(
+                      HTTPRequest(url, method="POST", headers=headers, body=b"", request_timeout=90)
+                  )
+              body = json.loads(resp.body) or {}
+          except Exception as e:
+              # Never log the response body: on success it holds the token.
+              spawner.log.warning(
+                  "No MLflow credentials for team %r (%s); starting without them",
+                  team_name, getattr(e, "code", type(e).__name__),
+              )
+              return {}
+          if not (body.get("mlflow_tracking_uri") and body.get("mlflow_username") and body.get("mlflow_token")):
+              spawner.log.warning("Incomplete MLflow answer for team %r; starting without it", team_name)
+              return {}
+          spawner.log.info("Loaded MLflow account %s for team %r", body["mlflow_username"], team_name)
+          return {
+              "MLFLOW_TRACKING_URI": body["mlflow_tracking_uri"],
+              "MLFLOW_TRACKING_USERNAME": body["mlflow_username"],
+              "MLFLOW_TRACKING_PASSWORD": body["mlflow_token"],
+          }
 
       async def fetch_user_slurm_token(spawner):
           # Authoritative gate right before submission (also covers a direct
@@ -177,16 +290,89 @@ hub:
           # drives the Slurm account and working directory, and the team's
           # service user authenticates the REST requests; all are resolved
           # here and are NOT user-editable in the spawn form.
-          token, project, service_user = await resolve_slurm_token(spawner)
+          token, project, service_user, team_name = await resolve_slurm_token(spawner)
           spawner.slurm_token = token
           spawner.account = project
           spawner.slurm_user = service_user
           spawner.current_working_directory = _working_directory_for(project)
 
+          # The team's MLflow credentials go into THIS spawn's environment
+          # only. Build a new dict: the configured `environment` dict can be
+          # shared between spawners, and changing it in place could leak one
+          # team's token into another team's job.
+          # EG_MLFLOW_PERSONAL_TOKEN=0 stops energyguard-sdk from creating the
+          # user's personal MLflow token here (that would replace the token
+          # they use on the EnergyGuard hub); it uses these credentials instead.
+          mlflow_env = await resolve_mlflow_credentials(spawner, team_name)
+          spawner.environment = {
+              **spawner.environment,
+              **mlflow_env,
+              "EG_MLFLOW_PERSONAL_TOKEN": "0",
+              "EG_ROOT": _env_root_for(project, service_user),
+          }
+
       c.SlurmRESTAPISpawner.pre_spawn_hook = fetch_user_slurm_token
 
+      from slurmrestapispawner import SlurmRESTAPISpawner
+
+      class MeluxinaSlurmSpawner(SlurmRESTAPISpawner):
+          """SlurmRESTAPISpawner that never mistakes a failed check for a dead job.
+
+          Upstream poll() returns "stopped" on ANY error, and the Hub then calls
+          stop(), which scancels the job: one slurmrestd hiccup kills a training
+          run. And the Hub DB keeps only job_id, so after a Hub restart the
+          token/service user are gone and every check fails the same way.
+          """
+
+          async def _ensure_slurm_credentials(self):
+              # Rebuilt from the DB after a Hub restart: re-resolve from the
+              # token store (the user's email is in the encrypted auth_state).
+              if not (self.slurm_token and self.slurm_user):
+                  await fetch_user_slurm_token(self)
+
+          async def poll(self):
+              if not self.job_id:
+                  return 1
+              try:
+                  await self._ensure_slurm_credentials()
+                  job = await self._get_job(self.job_id)
+              except Exception:
+                  self.log.exception(
+                      "Could not check Slurm job %s for %s; assuming it is still running",
+                      self.job_id, self.user.name,
+                  )
+                  return None
+              if not job:
+                  # 404: Slurm no longer knows the job, it has ended.
+                  return 1
+              state = self._job_state(job)
+              if not state:
+                  return None
+              match state[0]:
+                  case "RUNNING" | "PENDING" | "COMPLETING" | "CONFIGURING" | "SUSPENDED":
+                      return None
+                  case "COMPLETED":
+                      return 0
+                  case _:
+                      return 1
+
+          async def stop(self, now=False):
+              if self.job_id:
+                  await self._ensure_slurm_credentials()
+              await super().stop(now)
+
+      # Config set on c.SlurmRESTAPISpawner applies to this subclass too.
+      c.JupyterHub.spawner_class = MeluxinaSlurmSpawner
+
+      # EG_SUFFIX is added to the job's folder names in the prologue ($EG_ROOT,
+      # set per spawn in fetch_user_slurm_token, is shared by every hub that
+      # spawns as the same service user). Empty on production, so its paths are
+      # $EG_ROOT/test_restapi and $EG_ROOT/eg-kernel. The stage hub sets
+      # "-stage" (values-stage.yaml), so its jobs build their own
+      # $EG_ROOT/eg-kernel-stage and never touch production's kernel.
       c.SlurmRESTAPISpawner.environment = {
-          "COMPUTE_HUB_BASE": os.environ["COMPUTE_HUB_BASE"]
+          "COMPUTE_HUB_BASE": os.environ["COMPUTE_HUB_BASE"],
+          "EG_SUFFIX": os.environ.get("EG_SUFFIX", ""),
       }
       c.SlurmRESTAPISpawner.slurmrestd_url = "https://slurm.cloud.lxp.lu"
       # slurmrestd at slurm.cloud.lxp.lu dropped v0.0.40 (404); it now serves
@@ -204,6 +390,9 @@ hub:
       # kernel venv inline (see prologue); later spawns skip it via the stamp
       # file. Must stay above the prologue's 1800s concurrent-build wait.
       c.SlurmRESTAPISpawner.start_timeout = 2400
+      # Time from the server reporting its port to answering /api. JupyterLab
+      # loads from Lustre, which on slow days takes over the 30 s default.
+      c.SlurmRESTAPISpawner.http_timeout = 180
       c.SlurmRESTAPISpawner.debug_slurm_api = False
       c.SlurmRESTAPISpawner.debug_show_batch_script = False
       c.SlurmRESTAPISpawner.enable_user_options_form = True
@@ -211,23 +400,71 @@ hub:
       c.SlurmRESTAPISpawner.prologue = """
       export HOME=$(getent passwd $USER | cut -d: -f6)
       module load Python
-      export VENV="$HOME/test_restapi"
-      if [[ ! -d $VENV ]]; then
-          python3 -m venv $VENV
-          source $VENV/bin/activate
-          pip install --upgrade pip
-          pip install uv
-          uv pip install jupyterhub jupyterlab
-          uv pip install git+https://github.com/LuxProvide/slurmrestapispawner.git
+      # Environments live in $EG_ROOT on the project's storage (set per spawn
+      # by the hub, see _env_root_for), NOT in $HOME: $HOME's 100,000-file
+      # quota cannot hold them. No pip/uv cache either, since it defaults to
+      # $HOME/.cache and would fill the same quota.
+      export EG_ROOT="${EG_ROOT:?EG_ROOT is not set by the hub}"
+      mkdir -p "$EG_ROOT" || { echo "Cannot create $EG_ROOT" >&2; exit 1; }
+      export PIP_NO_CACHE_DIR=1 UV_NO_CACHE=1
+      # ${EG_SUFFIX} is empty on production and "-stage" on the stage hub
+      # (see c.SlurmRESTAPISpawner.environment).
+      export VENV="$EG_ROOT/test_restapi${EG_SUFFIX}"
+      # The server venv counts as built only when its stamp exists. A folder
+      # alone is not enough: a build that dies halfway (quota, network) leaves
+      # a folder without slurmrestapi-singleuser, and every later job would
+      # skip the build and fail with "command not found".
+      VENV_STAMP="$VENV/.server-venv-complete"
+      VENV_LOCK="$EG_ROOT/.server-venv-build${EG_SUFFIX}.lock"
+      if [[ ! -f "$VENV_STAMP" ]]; then
+          if [[ -d "$VENV_LOCK" ]] && [[ -n "$(find "$VENV_LOCK" -maxdepth 0 -mmin +30 2>/dev/null)" ]]; then
+              rmdir "$VENV_LOCK" 2>/dev/null
+          fi
+          if mkdir "$VENV_LOCK" 2>/dev/null; then
+              trap 'rmdir "$VENV_LOCK" 2>/dev/null' EXIT TERM INT
+              rm -rf "$VENV"
+              # A standalone subshell: set -e is ignored inside "( ... ) && x".
+              (
+                  set -e
+                  python3 -m venv "$VENV"
+                  source "$VENV/bin/activate"
+                  pip install --upgrade pip
+                  pip install uv
+                  uv pip install jupyterhub jupyterlab
+                  uv pip install git+https://github.com/LuxProvide/slurmrestapispawner.git
+                  test -x "$VENV/bin/slurmrestapi-singleuser"
+              )
+              VENV_RC=$?
+              if [[ $VENV_RC -eq 0 ]]; then
+                  touch "$VENV_STAMP"
+              else
+                  echo "Server venv build FAILED (rc=$VENV_RC) in $VENV" >&2
+                  rm -rf "$VENV"
+              fi
+              rmdir "$VENV_LOCK" 2>/dev/null
+              trap - EXIT TERM INT
+          else
+              echo "Server venv build in progress in another job - waiting up to 10 min" >&2
+              for _ in $(seq 1 60); do
+                  [[ -f "$VENV_STAMP" ]] && break
+                  sleep 10
+              done
+          fi
       fi
-      source $VENV/bin/activate
+      if [[ ! -f "$VENV_STAMP" ]]; then
+          echo "Server venv $VENV is not ready - see the errors above" >&2
+          exit 1
+      fi
+      source "$VENV/bin/activate"
 
       # ---- EnergyGuard kernel (eg-default) ------------------------------
       # Mirrors Dockerfile.singleuser from epu-ntua/EnergyGuard-JupyterHub,
       # adapted from a container image to a venv on shared storage. Built once
       # per Slurm service user: every member of a team spawns as the same Unix
       # user, so the first spawn for a new team pays the build and every spawn
-      # after it is a no-op. energyguard-sdk / MLflow SSO is NOT installed yet.
+      # after it is a no-op. energyguard-sdk is installed from this repo with
+      # its personal-token step turned off (EG_MLFLOW_PERSONAL_TOKEN=0, set per
+      # spawn by the hub): MLflow uses the team credentials the hub provides.
       #
       # MeluXina module providing PyTorch (built against the cluster's CUDA).
       # From `module spider PyTorch`: newest CUDA build, the -whl variant is
@@ -236,10 +473,19 @@ hub:
       # 2.6.1 (targeting 2.10) supports it.
       EG_TORCH_MODULE="PyTorch/2.9.1-foss-2025a-CUDA-12.8.0-whl"
 
-      EG_VERSION=1
-      EG_ENV="$HOME/eg-kernel"
+      # energyguard-sdk, from the energyguard-sdk folder of this repo. Change
+      # the ref after "@" to install another branch or tag.
+      EG_SDK_SOURCE="energyguard-sdk @ git+https://github.com/EnergyGuardProject/jupyterhub_meluxina.git@mlflow_integration#subdirectory=energyguard-sdk"
+
+      # v2: adds energyguard-sdk.
+      # v3: the venv adds the module stack's packages itself (eg-ebpythonprefixes.pth,
+      #     since energyguard-sdk's sitecustomize.py hides EasyBuild's) and the
+      #     build checks the kernel's imports; v2 kernels died on start.
+      # v4: adds u8darts, statsforecast and xgboost.
+      EG_VERSION=4
+      EG_ENV="$EG_ROOT/eg-kernel${EG_SUFFIX}"
       EG_STAMP="$EG_ENV/.eg-complete-v${EG_VERSION}"
-      EG_LOCK="$HOME/.eg-kernel-build.lock"
+      EG_LOCK="$EG_ROOT/.eg-kernel-build${EG_SUFFIX}.lock"
 
       # Never start a build the job cannot finish. The spawn form lets users
       # pick the wall clock (as low as 10 min), and a build killed halfway
@@ -294,7 +540,33 @@ hub:
                       scikit-learn==1.8.0 \
                       tqdm==4.67.1 \
                       requests==2.32.5 \
-                      pytorch_lightning==2.6.1
+                      pytorch_lightning==2.6.1 \
+                      u8darts==0.39.0 \
+                      statsforecast==2.1.1 \
+                      xgboost==3.2.0 \
+                      "$EG_SDK_SOURCE"
+                  # The packages of the module stack (python-dateutil and others
+                  # from Python-bundle-PyPI, SciPy-bundle, ...) are not copied into
+                  # the venv: they are found through $EBPYTHONPREFIXES, which
+                  # EasyBuild's sitecustomize.py (in the base Python) turns into
+                  # sys.path entries. energyguard-sdk installs its OWN top-level
+                  # sitecustomize.py into the venv, which comes first on sys.path
+                  # and hides EasyBuild's, so those entries were never added and
+                  # the kernel died with "No module named 'dateutil'". The venv
+                  # therefore adds them itself: a .pth file runs at every
+                  # interpreter start, whatever sitecustomize does, after the
+                  # venv's own packages and before the base Python's, so the
+                  # versions pinned above still win. Python runs a .pth line
+                  # with exec(), where a comprehension or lambda cannot see the
+                  # imported names, hence map/filter only.
+                  EG_SITE=$("$EG_ENV/bin/python" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
+                  cat > "$EG_SITE/eg-ebpythonprefixes.pth" <<'PTH'
+      import itertools, os, site, sys; list(map(site.addsitedir, filter(os.path.isdir, map(os.path.join, filter(None, os.environ.get("EBPYTHONPREFIXES", "").split(os.pathsep)), itertools.repeat(os.path.join("lib", "python%d.%d" % sys.version_info[:2], "site-packages"))))))
+      PTH
+                  # Fail the build (no stamp, retried next spawn) unless the
+                  # kernel can actually start: what ipykernel_launcher imports,
+                  # plus torch from the module and the forecasting libraries.
+                  "$EG_ENV/bin/python" -c 'import dateutil, jupyter_client, ipykernel, torch, mlflow, mlflow_sso, darts, statsforecast, xgboost'
               )
               EG_RC=$?
               if [[ $EG_RC -ne 0 ]]; then
@@ -338,10 +610,13 @@ hub:
       fi
       # ---- end EnergyGuard kernel ---------------------------------------
 
-      export REQUESTS_CA_BUNDLE=$HOME/certs/mkcert-ca.crt
+      # Trust the public CAs AND the mkcert CA that signs the Hub's cert, so
+      # code in the server/kernels can still reach normal HTTPS sites.
+      cat /etc/pki/tls/certs/ca-bundle.crt "$HOME/certs/mkcert-ca.crt" > "$HOME/certs/ca-bundle-with-mkcert.crt"
+      export REQUESTS_CA_BUNDLE="$HOME/certs/ca-bundle-with-mkcert.crt"
       export SSL_CERT_FILE="${REQUESTS_CA_BUNDLE}"
       export CURL_CA_BUNDLE="${REQUESTS_CA_BUNDLE}"
       export JUPYTERHUB_API_URL="${COMPUTE_HUB_BASE}/hub/api"
       export JUPYTERHUB_ACTIVITY_URL="${JUPYTERHUB_API_URL}/users/${JUPYTERHUB_USER}/activity"
-      env | grep JUPYTER"""
+      env | grep JUPYTER | sed 's/TOKEN=.*/TOKEN=***/'"""
       #
