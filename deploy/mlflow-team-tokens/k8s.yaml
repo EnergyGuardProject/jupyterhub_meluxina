@@ -117,8 +117,8 @@ spec:
 ---
 # Who may connect: only the JupyterHub hub pod in the jupyterhub namespace.
 # Everything else in the cluster is blocked.
-# The dashboard (at ICCS) is NOT allowed yet: add a rule for it once it is
-# decided how it reaches this cluster (VPN tunnel).
+# The dashboard (at ICCS) comes in over the VPN through the Cilium ingress;
+# ingress.yaml has that route and its policy (dashboard calls only).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

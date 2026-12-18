@@ -156,6 +156,29 @@ This checks that a new team never gets an older team's MLflow account. Use
 Also: `DELETE /teams/{team_name}` with a name that never existed returns
 **204** and deletes nothing in MLflow.
 
+## 12. A team the dashboard never created (as the hub)
+
+The hub creates the account itself when `GET` answers 404. Use `hub-test-key`
+unless a step says otherwise.
+
+1. `GET /teams/{team_name}/token` with `Geo Lab`. Expect **404**.
+2. `POST /teams/{team_name}/token` with `Geo Lab`. Expect **201** with a token.
+   Execute it again: **200**, same `mlflow_username` and token.
+3. With `dashboard-test-key`: `POST /teams` with `{"team_name": "Geo Lab"}`.
+   Expect **200** and the same `mlflow_username`: the dashboard takes over the
+   hub's account. http://localhost:5000/fake/state shows one Geo Lab account.
+4. Rename while a server starts: with `dashboard-test-key` create `Solar Lab`;
+   with `hub-test-key` `POST /teams/{team_name}/token` for `Sun Lab` (201);
+   with `dashboard-test-key` `PUT /teams/{team_name}` `Solar Lab` →
+   `{"new_team_name": "Sun Lab"}`. Expect **200** with Solar Lab's
+   `mlflow_username`. The hub's Sun Lab account is gone from `/fake/state`.
+5. With `hub-test-key`, `POST /teams/{team_name}/token` for `Solar Lab` (the
+   old name). Expect **409** for 10 minutes after the rename.
+6. With `dashboard-test-key`, `DELETE` `Geo Lab`; then with `hub-test-key`
+   `POST /teams/{team_name}/token` for `Geo Lab`. Expect **409**, and no new
+   account in `/fake/state`.
+7. With `dashboard-test-key`, `POST /teams/{team_name}/token`. Expect **401**.
+
 ## After changing the code
 
 ```powershell

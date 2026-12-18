@@ -1,0 +1,119 @@
+# Ingress for the STAGE hub, so MeluXina compute nodes can reach it.
+#
+# Route:  compute node --HTTPS:443--> Cilium shared ingress 10.40.250.35
+#         (SNI/Host: hub-stage.p201115.cloud.lxp.lu) --> jupyterhub-stage/proxy-public:80
+#
+# Same path production's compute nodes use for https://hub.p201115.cloud.lxp.lu:
+# straight to the cluster's ingress, no Nginx Proxy Manager and no DNS record
+# of our own (MeluXina's DNS resolves *.p201115.cloud.lxp.lu to 10.40.250.35).
+# The browser never comes this way: people use stage only through
+#   kubectl port-forward -n jupyterhub-stage svc/proxy-public 8080:80
+# and http://localhost:8080 (PUBLIC_HUB_URL in values-stage.yaml).
+#
+# The Cilium ingress runs in shared mode: every Ingress is served by the one
+# LoadBalancer kube-system/cilium-ingress at 10.40.250.35, and requests are
+# routed by their Host header. This Ingress only adds a route for the stage
+# host; production's host (hub.p201115.cloud.lxp.lu) and its routes are not
+# changed.
+#
+# HTTPS, because MeluXina reaches 10.40.250.35 on port 443 only (port 80 times
+# out from there). The certificate is stage's own, for
+# hub-stage.p201115.cloud.lxp.lu only, signed by the same mkcert CA as
+# production's. The notebook jobs already trust that CA
+# ($HOME/certs/mkcert-ca.crt on MeluXina), so nothing changes there.
+# Create the Secret once (hub-stage.pem / hub-stage-key.pem are git-ignored):
+#   kubectl -n jupyterhub-stage create secret tls hub-stage-cert \
+#     --cert=hub-stage.pem --key=hub-stage-key.pem
+# The mkcert certificate expires on 2029-03-17.
+#
+# Test from a MeluXina login or compute node (answers {"version": ...}):
+#   curl --cacert ~/certs/mkcert-ca.crt https://hub-stage.p201115.cloud.lxp.lu/hub/api
+# Test from a machine on the ICCS-MeluXina VPN:
+#   curl -k --resolve hub-stage.p201115.cloud.lxp.lu:443:10.40.250.35 \
+#     https://hub-stage.p201115.cloud.lxp.lu/hub/api
+#
+# Apply:
+#   kubectl apply -f deploy/stage-ingress.yaml
+# compute-hub-base in meluxina-secret-stage.yaml is
+# https://hub-stage.p201115.cloud.lxp.lu; after changing it:
+#   kubectl apply -f meluxina-secret-stage.yaml
+#   kubectl rollout restart deployment/hub -n jupyterhub-stage
+# The browser keeps using http://localhost:8080 (PUBLIC_HUB_URL), so the
+# Keycloak redirect URI does not change.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: hub
+  namespace: jupyterhub-stage
+spec:
+  ingressClassName: cilium
+  tls:
+    - hosts:
+        - hub-stage.p201115.cloud.lxp.lu
+      secretName: hub-stage-cert
+  rules:
+    - host: hub-stage.p201115.cloud.lxp.lu
+      http:
+        # ONLY the hub API calls a notebook server on a compute node makes
+        # (taken from production's hub log: every request that came in through
+        # the ingress). Everything a browser uses (/hub/login, /hub/spawn,
+        # /user/...) gets 404 here, so people can use stage only through
+        # kubectl port-forward on localhost:8080.
+        #   /hub/api                 version check at server start
+        #   /hub/api/user            who owns this token (every request)
+        #   /hub/api/oauth2/token    finish a user's login to the server
+        #   /hub/api/slurmrestapi    the job reports its host and port
+        #   /hub/api/users/<name>    activity, and the SDK's auth_state read
+        paths:
+          - path: /hub/api
+            pathType: Exact
+            backend: &proxy
+              service:
+                name: proxy-public
+                port:
+                  number: 80
+          - path: /hub/api/user
+            pathType: Exact
+            backend: *proxy
+          - path: /hub/api/oauth2/token
+            pathType: Exact
+            backend: *proxy
+          - path: /hub/api/slurmrestapi
+            pathType: Prefix
+            backend: *proxy
+          - path: /hub/api/users
+            pathType: Prefix
+            backend: *proxy
+---
+# Second lock, on the stage proxy pod itself. values-stage.yaml removes the
+# chart's "anyone in the cluster may reach the proxy on http" rule
+# (proxy.chp.networkPolicy.allowedIngressPorts: []). This policy then lets the
+# Cilium ingress reach it for the same API paths only. Other pods in the
+# cluster are blocked. kubectl port-forward is not affected: it enters the pod
+# on its own loopback, where network policies do not apply.
+# The paths are regexes matched against the whole path, query string included.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: proxy-from-ingress
+  namespace: jupyterhub-stage
+spec:
+  endpointSelector:
+    matchLabels:
+      app: jupyterhub
+      component: proxy
+      release: jupyterhub-stage
+  ingress:
+    - fromEntities:
+        - ingress
+      toPorts:
+        - ports:
+            - port: "8000"
+              protocol: TCP
+          rules:
+            http:
+              - path: "/hub/api(\\?.*)?"
+              - path: "/hub/api/user(\\?.*)?"
+              - path: "/hub/api/oauth2/token(\\?.*)?"
+              - path: "/hub/api/slurmrestapi([/?].*)?"
+              - path: "/hub/api/users([/?].*)?"

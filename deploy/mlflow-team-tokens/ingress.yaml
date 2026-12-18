@@ -1,0 +1,68 @@
+# Access for the dashboard (at ICCS) to the MLflow team tokens service, over
+# the ICCS-MeluXina VPN. Not public: no DNS record and no Nginx Proxy Manager.
+#
+# Route:  dashboard --HTTP over the VPN--> Cilium shared ingress 10.40.250.35
+#         (Host: ${TOKENS_HOST}) --> ${TOKENS_NS}/mlflow-team-tokens:8000
+#
+# The host is only a routing key for the shared ingress: it never has to
+# resolve. The dashboard either sends that Host header itself or maps the
+# name to 10.40.250.35 in its hosts file. No TLS: the VPN encrypts the hop.
+#
+# The CiliumNetworkPolicy lets traffic from the Cilium ingress (the "ingress"
+# entity) reach the pod, but ONLY for the dashboard's calls and /health.
+# GET and POST /teams/{team}/token (the hub's calls, which return tokens) are
+# refused here, so they stay reachable only from the hub pods (NetworkPolicy in
+# k8s.yaml). A refused call gets 403 "Access denied" from Cilium's proxy.
+#
+# Apply (envsubst comes with gettext):
+#   TOKENS_NS=mlflow-team-tokens-stage TOKENS_HOST=mlflow-team-tokens-stage.p201115.cloud.lxp.lu \
+#     envsubst '$TOKENS_NS $TOKENS_HOST' < deploy/mlflow-team-tokens/ingress.yaml | kubectl apply -f -
+# Production: TOKENS_NS=mlflow-team-tokens TOKENS_HOST=mlflow-team-tokens.p201115.cloud.lxp.lu
+#
+# Test from a machine on the VPN:
+#   curl -H "Host: ${TOKENS_HOST}" http://10.40.250.35/health
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: mlflow-team-tokens
+  namespace: ${TOKENS_NS}
+spec:
+  ingressClassName: cilium
+  rules:
+    - host: ${TOKENS_HOST}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: mlflow-team-tokens
+                port:
+                  number: 8000
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: mlflow-team-tokens-from-ingress
+  namespace: ${TOKENS_NS}
+spec:
+  endpointSelector:
+    matchLabels:
+      app: mlflow-team-tokens
+  ingress:
+    - fromEntities:
+        - ingress
+      toPorts:
+        - ports:
+            - port: "8000"
+              protocol: TCP
+          rules:
+            http:
+              - method: GET
+                path: "/health"
+              - method: POST
+                path: "/teams"
+              - method: PUT
+                path: "/teams/[^/]+"
+              - method: DELETE
+                path: "/teams/[^/]+"

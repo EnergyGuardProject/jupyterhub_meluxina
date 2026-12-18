@@ -35,7 +35,10 @@ tokens, which the EnergyGuard hub uses, are never created or changed here.
 5. The Hub calls `GET /teams/{team_name}/token` on the team MLflow token service
    and adds `MLFLOW_TRACKING_URI`, `MLFLOW_TRACKING_USERNAME` and
    `MLFLOW_TRACKING_PASSWORD` to this spawn's environment, together with
-   `EG_MLFLOW_PERSONAL_TOKEN=0`. See [MLflow](#mlflow).
+   `EG_MLFLOW_PERSONAL_TOKEN=0`. If the team has no MLflow account yet (the
+   service answers 404), the Hub asks the service to create one with
+   `POST /teams/{team_name}/token`, which returns the new token. See
+   [MLflow](#mlflow).
 6. The Hub submits the job to `slurmrestd`.
 
 If the token store answers 400 or 404, or returns no token, project or service
@@ -44,9 +47,9 @@ or returns another error, the user sees a message that the HPC token service is
 unavailable. The check runs on every spawn, so changes to teams and tokens apply
 at the next spawn.
 
-MLflow never blocks a spawn. If the MLflow token service is not configured, has
-no token for the team, or cannot be reached, the Hub logs a warning and the
-server starts without MLflow credentials.
+MLflow never blocks a spawn. If the MLflow token service is not configured,
+cannot give the team a token, or cannot be reached, the Hub logs a warning and
+the server starts without MLflow credentials.
 
 Logging out of JupyterHub also ends the Keycloak session.
 

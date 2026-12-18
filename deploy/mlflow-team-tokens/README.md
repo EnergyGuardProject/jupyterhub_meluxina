@@ -4,6 +4,29 @@ The service (`mlflow_team_tokens.py`) gives each EnergyGuard team one MLflow
 service account and token, stored encrypted in Kubernetes Secrets. The
 MeluXina hub asks it for the team's token when a user starts a server.
 
+Accounts are normally created by the dashboard (`POST /teams`) when a team is
+created. A MeluXina team can still have none: it is older than the service, or
+the dashboard's call failed. Then the hub's `GET /teams/{team}/token` gets 404,
+and the hub creates the account with `POST /teams/{team}/token` (hub key only).
+That account is like any other, marked `created_by: hub` in its Secret, and:
+
+- **Dashboard creates the team later:** `POST /teams` keeps the hub's account
+  and token (200) and marks it `created_by: dashboard`. A team never gets two
+  accounts, also when the hub and the dashboard ask at the same moment.
+- **Dashboard renames a team** while a user starts a server under the new
+  name (the hub created an account for it before the dashboard's `PUT`):
+  the rename still succeeds, the team keeps its own account, and the hub's
+  new account is deleted from MLflow. A rename onto a team the dashboard made
+  is still refused (409).
+- **Dashboard deletes a team, or renames it away:** for
+  `RECREATE_GRACE_SECONDS` (default 600) the hub cannot create an account
+  under the old name (409), so a server that was starting at that moment
+  leaves no account behind. The dashboard's own `POST /teams` can at any time.
+
+Changes to one team (create, rename, delete, token renewal) run one at a time.
+The locks for that are in the pod, one more reason the service runs as a single
+pod.
+
 It runs in its **own namespace, `mlflow-team-tokens`**, separate from the
 hub's `jupyterhub` namespace. Its permission covers Secrets in its own
 namespace only, so it cannot read the hub's Secrets (such as
@@ -86,6 +109,27 @@ The network rule in `k8s.yaml` lets only the hub pod in the `jupyterhub`
 namespace connect. If the hub's own network policy limits where the hub may
 connect to, it must allow this address too.
 
+## 5. Connect the dashboard
+
+The dashboard (at ICCS) reaches the cluster over the ICCS to MeluXina VPN,
+through the shared Cilium ingress at `10.40.250.35`. `ingress.yaml` adds an
+Ingress for a host name that only routes (it needs no DNS record) and a
+CiliumNetworkPolicy that lets the ingress reach the pod for the dashboard's
+calls and `/health` only. `GET` and `POST /teams/{team}/token` through the
+ingress get 403 from Cilium, so tokens stay readable, and the hub's account
+creation usable, from the hub pods only.
+
+```bash
+# Production. For stage: TOKENS_NS=mlflow-team-tokens-stage TOKENS_HOST=mlflow-team-tokens-stage.p201115.cloud.lxp.lu
+TOKENS_NS=mlflow-team-tokens TOKENS_HOST=mlflow-team-tokens.p201115.cloud.lxp.lu \
+  envsubst '$TOKENS_NS $TOKENS_HOST' < deploy/mlflow-team-tokens/ingress.yaml | kubectl apply -f -
+curl -H "Host: mlflow-team-tokens.p201115.cloud.lxp.lu" http://10.40.250.35/health   # {"status":"ok"}
+```
+
+The dashboard calls `http://10.40.250.35` with that `Host` header (or maps
+the name to `10.40.250.35` in its hosts file) and its `X-API-Key`. The hop
+is plain HTTP inside the VPN.
+
 ## Updating
 
 ```bash
@@ -97,9 +141,5 @@ kubectl set image -n mlflow-team-tokens deployment/mlflow-team-tokens mlflow-tea
 
 ## Not covered yet
 
-- **The dashboard's access.** The dashboard (at ICCS) calls the create and
-  delete endpoints. It cannot reach this cluster until the ICCS to MeluXina
-  VPN exists, and the network rule does not allow it yet. Add a rule when that
-  connection is decided.
 - **MLflow from the compute nodes.** Notebooks run on MeluXina compute nodes
   and must be able to reach `https://mlflow.energy-guard.eu`.

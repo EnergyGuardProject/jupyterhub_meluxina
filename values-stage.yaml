@@ -30,6 +30,14 @@ hub:
 proxy:
   service:
     type: ClusterIP   # reached only through kubectl port-forward, no public address
+  chp:
+    networkPolicy:
+      # The chart lets any pod in the cluster reach the proxy on http. Stage
+      # removes that: people use stage only through kubectl port-forward
+      # (loopback, not subject to network policies), and the compute nodes
+      # come in through the Cilium ingress, which deploy/stage-ingress.yaml
+      # allows for the hub API paths only (CiliumNetworkPolicy proxy-from-ingress).
+      allowedIngressPorts: []
 prePuller:
   continuous:
     enabled: false    # no image-pulling pod on every node: notebooks run on Slurm, not in Kubernetes
